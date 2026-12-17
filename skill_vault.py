@@ -40,8 +40,7 @@ def tokens(text):
     out = set(re.findall(r"[a-z0-9][a-z0-9_\-]*", text))
     cjk = re.findall(r"[一-鿿]+", text)
     for run in cjk:
-        if len(run) == 1:
-            out.add(run)
+        out.update(run)  # unigrams: single-char triggers must be matchable
         for i in range(len(run) - 1):
             out.add(run[i:i + 2])
     return out
@@ -259,9 +258,11 @@ def route(task, skills, top_k=3):
         score, reasons = 0.0, []
         trig_score = 0.0
         for trig in s["triggers"]:
-            hit = tokens(trig) & tt
-            if hit:
-                w = 2.0 * len(hit) / max(1, len(tokens(trig)))
+            et = tokens(trig)
+            hit = et & tt
+            cov = len(hit) / max(1, len(et))
+            if cov >= 0.65:
+                w = 2.0 * cov * cov  # partial trigger hits count much less
                 trig_score += w
                 reasons.append(f"trigger '{trig}' +{w:.1f}")
         if trig_score > TRIGGER_SCORE_CAP:
@@ -270,7 +271,7 @@ def route(task, skills, top_k=3):
         score += trig_score
         dh = tokens(s["description"]) & tt
         if dh:
-            w = 0.5 * math.sqrt(len(dh))
+            w = 0.3 * math.sqrt(len(dh))
             score += w
             reasons.append(f"description {sorted(dh)[:4]} +{w:.1f}")
         excluded = False
