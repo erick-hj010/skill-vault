@@ -86,6 +86,8 @@ def parse_skill(text, path=""):
     if not meta.get("name") or not meta.get("description"):
         raise ValueError(f"{path}: name and description are required")
     meta["status"] = meta.get("status") or "active"
+    if meta["status"] not in ("active", "archived", "candidate"):
+        raise ValueError(f"{path}: bad status {meta['status']!r}")
     meta.setdefault("last_used", "")
     meta.setdefault("created_at", "")
     meta["body"] = body
@@ -120,7 +122,8 @@ def atomic_write(path, text):
     for _ in range(10):
         tmp = f"{path}.{secrets.token_hex(6)}.tmp"
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
             break
         except FileExistsError:
             continue
@@ -171,6 +174,10 @@ def skill_path(vault, name):
     safe = re.sub(r"[^\w\-]+", "-", name, flags=re.UNICODE).strip("-").lower()
     if not safe:
         raise ValueError("skill name has no usable characters")
+    if len(safe.encode("utf-8")) > 100:
+        import hashlib
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        safe = safe[:60].rstrip("-") + "-" + digest
     return os.path.join(vault, safe + ".md")
 
 
@@ -190,9 +197,17 @@ def admission_errors(meta, existing, force=False):
         errs.append(f"verified {meta.get('verified', 0)} < {MIN_VERIFIED}: "
                     "one-off work belongs in memory, not the vault "
                     "(--force to override, recorded in the file)")
-    trig_norm = [x.lower() for x in meta.get("triggers", [])]
+    trig_norm = [frozenset(tokens(x)) for x in meta.get("triggers", [])]
     if len(trig_norm) != len(set(trig_norm)):
         errs.append("duplicate triggers inside the skill")
+    if any(not x for x in trig_norm):
+        errs.append("trigger with no usable tokens")
+    if not tokens(meta.get("description", "")):
+        errs.append("description with no usable tokens")
+    try:
+        skill_path(".", meta.get("name", ""))
+    except ValueError:
+        errs.append("skill name has no usable characters")
     if meta.get("status", "active") not in ("active", "archived", "candidate"):
         errs.append(f"status must be active/archived, got {meta.get('status')!r}")
     for k in ("last_used", "created_at"):
@@ -203,16 +218,16 @@ def admission_errors(meta, existing, force=False):
             except ValueError:
                 errs.append(f"{k} must be YYYY-MM-DD, got {v!r}")
     blob = meta.get("description", "") + " " + " ".join(meta.get("triggers", []))
-    my_triggers = {x.lower() for x in meta.get("triggers", [])}
+    my_triggers = {frozenset(tokens(x)) for x in meta.get("triggers", [])}
     for other in existing:
         if other["name"] == meta.get("name"):
             errs.append(f"name already exists: {other['name']}")
             continue
-        if other.get("status") != "active":
+        if other.get("status") == "archived":
             continue  # archived skills do not block replacements
-        shared = my_triggers & {x.lower() for x in other["triggers"]}
+        shared = my_triggers & {frozenset(tokens(x)) for x in other["triggers"]}
         if shared:
-            errs.append(f"trigger conflict with {other['name']}: {sorted(shared)}")
+            errs.append(f"trigger conflict with {other['name']}")
             continue
         oblob = other["description"] + " " + " ".join(other["triggers"])
         sim = max(similarity(blob, oblob),
@@ -262,10 +277,10 @@ def route(task, skills, top_k=3):
         if excluded:
             continue
         if score >= MIN_ROUTE_SCORE:
-            scored.append((round(score, 2), s, reasons))
+            scored.append((score, s, reasons))
     scored.sort(key=lambda x: (-x[0], -x[1].get("uses", 0),
                                -x[1].get("verified", 0), x[1]["name"]))
-    return scored[:top_k]
+    return [(round(sc, 2), s, r) for sc, s, r in scored[:top_k]]
 
 
 def stale(skills, today=None, days=STALE_DAYS):
@@ -298,6 +313,10 @@ def cmd_add(args):
     with open(args.file, encoding="utf-8") as f:
         meta = parse_skill(f.read(), args.file)
     os.makedirs(args.vault, exist_ok=True)
+    if meta.get("status") != "active" and not args.force:
+        print(f"REJECTED: add only accepts active skills, got {meta.get('status')!r} "
+              "(use retire/restore for state changes)")
+        return 1
     errs = admission_errors(meta, load_vault(args.vault), force=args.force)
     if errs:
         print("REJECTED:")
@@ -308,13 +327,16 @@ def cmd_add(args):
         meta["status"] = "candidate"  # quarantined: does not route
         meta["body"] += "\n\n<!-- admitted with --force below verified gate -->"
     p = skill_path(args.vault, meta["name"])
-    if os.path.islink(p) or os.path.exists(p):
-        print(f"REJECTED: target already exists: {p} (refusing to overwrite)")
-        return 1
     meta.setdefault("created_at", "")
     if not meta["created_at"]:
         meta["created_at"] = date.today().isoformat()
-    atomic_write(p, render_skill(meta))
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        print(f"REJECTED: target already exists: {p} (refusing to overwrite)")
+        return 1
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(render_skill(meta))
     print(f"added {meta['name']} -> {p}")
     return 0
 
@@ -327,17 +349,22 @@ def cmd_list(args):
 
 
 def cmd_route(args):
-    hits = route(args.task, load_vault(args.vault), top_k=args.top)
+    hits = route(args.task, load_vault(args.vault), top_k=max(args.top, 2))
+    ambiguous = len(hits) > 1 and hits[0][0] - hits[1][0] < AMBIGUITY_GAP - 1e-9
+    hits = hits[:args.top]
     if args.json:
-        print(json.dumps([{"score": sc, "name": s["name"],
-                           "description": s["description"], "path": s["_path"],
-                           "reasons": r, "body": s["body"]}
-                          for sc, s, r in hits], ensure_ascii=False, indent=2))
+        print(json.dumps({"ambiguous": ambiguous,
+                          "hits": [{"score": sc, "name": s["name"],
+                                    "description": s["description"],
+                                    "path": s["_path"], "reasons": r,
+                                    "body": s["body"]}
+                                   for sc, s, r in hits]},
+                         ensure_ascii=False, indent=2))
         return 0
     if not hits:
         print("no confident match; do it from scratch, then consider adding one")
         return 0
-    if len(hits) > 1 and hits[0][0] - hits[1][0] < AMBIGUITY_GAP:
+    if ambiguous:
         print(f"AMBIGUOUS: top two within {AMBIGUITY_GAP}; ask or inspect both")
     for score, s, reasons in hits:
         print(f"{score:5.2f}  {s['name']}: {s['description']}  ({s['_path']})")
@@ -356,9 +383,20 @@ def cmd_show(args):
 
 
 def cmd_restore(args):
-    for s in load_vault(args.vault):
+    skills = load_vault(args.vault)
+    for s in skills:
         if s["name"] == args.name:
+            others = [o for o in skills if o["name"] != s["name"]]
+            probe = dict(s, status="active")
+            errs = [e for e in admission_errors(probe, others, force=True)
+                    if "already exists" not in e]
+            if errs:
+                print("REJECTED restore:")
+                for e in errs:
+                    print(" -", e)
+                return 1
             s["status"] = "active"
+            s["last_used"] = date.today().isoformat()
             atomic_write(s["_path"], render_skill(s))
             print(f"{s['name']} restored to active")
             return 0

@@ -158,3 +158,31 @@ class TestMengFixes(unittest.TestCase):
     def test_candidate_does_not_route(self):
         s = mk(name="x", triggers=["做事"], status="candidate")
         self.assertEqual(sv.route("做事", [s]), [])
+
+
+class TestRound3(unittest.TestCase):
+    def test_candidate_blocks_duplicate(self):
+        cand = mk(name="c1", status="candidate")
+        errs = sv.admission_errors(mk(name="c2"), [cand])
+        self.assertTrue(errs)
+
+    def test_trigger_variant_conflict(self):
+        a = mk(name="a", triggers=["审 仓库"])
+        errs = sv.admission_errors(mk(name="b", triggers=["审仓库"]), [a])
+        self.assertTrue(any("conflict" in e for e in errs))
+
+    def test_restore_refreshes_and_checks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            vault = os.path.join(d, "vault")
+            src = os.path.join(d, "s.md")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("---\nname: alpha\ndescription: 处理某类固定任务的标准步骤流程\n"
+                        "triggers: 做某事\nexcludes: 别的事\nverified: 0\n"
+                        "last_used: 2020-01-01\n---\n1. step\n")
+            self.assertEqual(sv.main(["--vault", vault, "add", src, "--force"]), 0)
+            self.assertEqual(sv.load_vault(vault)[0]["status"], "candidate")
+            self.assertEqual(sv.main(["--vault", vault, "restore", "alpha"]), 0)
+            s = sv.load_vault(vault)[0]
+            self.assertEqual(s["status"], "active")
+            self.assertEqual(s["last_used"], date.today().isoformat())
