@@ -47,6 +47,12 @@ def tokens(text):
     return out
 
 
+def trigger_key(text):
+    """Normalize a trigger for dedupe/conflict: strip spaces/punctuation
+    first so '审 仓库' and '审仓库' collide."""
+    return frozenset(tokens(re.sub(r"[^\w]+", "", text or "", flags=re.UNICODE)))
+
+
 def similarity(a, b):
     ta, tb = tokens(a), tokens(b)
     if not ta or not tb:
@@ -197,7 +203,7 @@ def admission_errors(meta, existing, force=False):
         errs.append(f"verified {meta.get('verified', 0)} < {MIN_VERIFIED}: "
                     "one-off work belongs in memory, not the vault "
                     "(--force to override, recorded in the file)")
-    trig_norm = [frozenset(tokens(x)) for x in meta.get("triggers", [])]
+    trig_norm = [trigger_key(x) for x in meta.get("triggers", [])]
     if len(trig_norm) != len(set(trig_norm)):
         errs.append("duplicate triggers inside the skill")
     if any(not x for x in trig_norm):
@@ -218,14 +224,14 @@ def admission_errors(meta, existing, force=False):
             except ValueError:
                 errs.append(f"{k} must be YYYY-MM-DD, got {v!r}")
     blob = meta.get("description", "") + " " + " ".join(meta.get("triggers", []))
-    my_triggers = {frozenset(tokens(x)) for x in meta.get("triggers", [])}
+    my_triggers = {trigger_key(x) for x in meta.get("triggers", [])}
     for other in existing:
         if other["name"] == meta.get("name"):
             errs.append(f"name already exists: {other['name']}")
             continue
         if other.get("status") == "archived":
             continue  # archived skills do not block replacements
-        shared = my_triggers & {frozenset(tokens(x)) for x in other["triggers"]}
+        shared = my_triggers & {trigger_key(x) for x in other["triggers"]}
         if shared:
             errs.append(f"trigger conflict with {other['name']}")
             continue
