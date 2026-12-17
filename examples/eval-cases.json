@@ -1,0 +1,4 @@
+[
+  {"task": "派猛猛蹬去抓资源", "expect": "codex-dispatch"},
+  {"task": "审一下这个仓库的代码", "expect": "repo-audit"}
+]
